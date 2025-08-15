@@ -40,11 +40,17 @@ export enum ERROR {
   INVALID_SCHEMA = 4,
 }
 
-export type GetWireProtocolValuesResult = {
+export type AnalyzeMessageResult = {
   /**
-   * the error code if not valid, otherwise undefined
+   * true if the message is valid
+   */
+  valid: boolean
+  /**
+   * the error code, if valid is false, otherwise undefined
    */
   error?: ERROR
+  /** the original exception, if available */
+  exception?: unknown
   /**
    * the header version
    */
@@ -57,18 +63,30 @@ export type GetWireProtocolValuesResult = {
    * the uuid of the schema
    */
   schemaId?: string
-}
-export type AnalyzeMessageResult = GetWireProtocolValuesResult & {
-  /**
-   * true if the message is valid
-   */
-  valid: boolean
-  /** the original exception, if available */
-  exception?: unknown
   /**
    * the glue schema
    */
   schema?: gluesdk.GetSchemaVersionResponse
+}
+
+class PromiseDispatcher {
+  private active = 0
+  private queue: Array<() => void> = []
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.queue.push(resolve))
+    }
+    this.active++
+    try {
+      return await fn()
+    } finally {
+      this.active--
+      const next = this.queue.shift()
+      if (next) next()
+    }
+  }
 }
 
 export class GlueSchemaRegistry<T> {
@@ -79,6 +97,7 @@ export class GlueSchemaRegistry<T> {
   */
   private gc: gluesdk.GlueClient
   public readonly registryName: string
+
   private glueSchemaIdCache: {
     [hash: string]: string
   }
@@ -86,17 +105,22 @@ export class GlueSchemaRegistry<T> {
     [key: string]: avro.Type
   }
 
+  private runningGlueSchemaLoads = new Map<string, Promise<gluesdk.GetSchemaVersionResponse>>()
+  private limiter: PromiseDispatcher
+
   /**
    * Constructs a GlueSchemaRegistry
    *
    * @param registryName - name of the Glue registry you want to use
    * @param props - optional AWS properties that are used when constructing the Glue object from the AWS SDK
+   * @param maxConcurrentGlueCalls optional maximum number of concurrent calls to the Glue service. Defaults to 1.
    */
-  constructor(registryName: string, props: gluesdk.GlueClientConfig) {
+  constructor(registryName: string, props: gluesdk.GlueClientConfig, maxConcurrentGlueCalls = 1) {
     this.gc = new gluesdk.GlueClient(props)
     this.registryName = registryName
     this.glueSchemaIdCache = {}
     this.avroSchemaCache = {}
+    this.limiter = new PromiseDispatcher(Math.max(1, maxConcurrentGlueCalls))
   }
 
   /**
@@ -109,34 +133,37 @@ export class GlueSchemaRegistry<T> {
   }
 
   private async loadGlueSchema(schemaId: string) {
-    const existingschema = await this.gc.send(
-      new gluesdk.GetSchemaVersionCommand({
-        SchemaVersionId: schemaId,
-      }),
+    const existing = this.runningGlueSchemaLoads.get(schemaId)
+    if (existing) return existing
+    const p = this.limiter.run(() =>
+      this.gc.send(
+        new gluesdk.GetSchemaVersionCommand({
+          SchemaVersionId: schemaId,
+        }),
+      ),
     )
-    return existingschema
+
+    this.runningGlueSchemaLoads.set(schemaId, p)
+
+    try {
+      const res = await p
+      return res
+    } finally {
+      this.runningGlueSchemaLoads.delete(schemaId)
+    }
   }
 
-  /**
-   * Creates a new schema in the AWS Glue Schema Registry.
-   * Note: do not use createSchema if you want to create a new version of an existing schema.
-   * Instead use register().
-   *
-   * @param props - the details about the schema
-   * @throws if the schema already exists
-   * @throws if the Glue compatibility check fails
-   */
   public async createSchema(props: CreateSchemaProps) {
-    const res = await this.gc.send(
-      new gluesdk.CreateSchemaCommand({
-        DataFormat: props.type,
-        Compatibility: props.compatibility,
-        SchemaName: props.schemaName,
-        SchemaDefinition: props.schema,
-        RegistryId: {
-          RegistryName: this.registryName,
-        },
-      }),
+    const res = await this.limiter.run(() =>
+      this.gc.send(
+        new gluesdk.CreateSchemaCommand({
+          DataFormat: props.type,
+          Compatibility: props.compatibility,
+          SchemaName: props.schemaName,
+          SchemaDefinition: props.schema,
+          RegistryId: { RegistryName: this.registryName },
+        }),
+      ),
     )
     if (res.SchemaVersionStatus === 'FAILURE') throw new Error('Schema registration failure')
     return res.SchemaVersionId
@@ -232,15 +259,16 @@ export class GlueSchemaRegistry<T> {
   }
 
   /**
-   * Analyze the binary message to retrieve Kafka Wire Protocol values
+   * Analyze the binary message to determine if it is valid and if so, what schema version it was encoded with.
    *
    * @param message - the binary message to analyze
-   * @returns - an object containing the wire protocol values @see GetWireProtocolValuesResult
+   * @returns - an object containing the analysis results @see AnalyzeMessageResult
    */
-  getWireProtocolValues(message: Buffer): GetWireProtocolValuesResult {
+  async analyzeMessage(message: Buffer): Promise<AnalyzeMessageResult> {
     const headerversion = message.readInt8(0)
     if (headerversion !== GlueSchemaRegistry.HEADER_VERSION) {
       return {
+        valid: false,
         error: ERROR.INVALID_HEADER_VERSION,
       }
     }
@@ -250,34 +278,14 @@ export class GlueSchemaRegistry<T> {
       compression !== GlueSchemaRegistry.COMPRESSION_ZLIB
     ) {
       return {
+        valid: false,
         error: ERROR.INVALID_COMPRESSION,
       }
     }
-    return {
-      headerversion,
-      compression,
-      schemaId: uuid.stringify(message, 2),
-    }
-  }
-
-  /**
-   * Analyze the binary message to determine if it is valid and if so, what schema it was encoded with.
-   *
-   * @param message - the binary message to analyze
-   * @returns - an object containing the analysis results @see AnalyzeMessageResult
-   */
-  async analyzeMessage(message: Buffer): Promise<AnalyzeMessageResult> {
-    const { error, schemaId, headerversion, compression } = this.getWireProtocolValues(message)
-
-    if (error) {
-      return { valid: false, error }
-    }
     try {
-      if (!schemaId) {
-        return { valid: false, error: ERROR.INVALID_SCHEMA_ID }
-      }
+      const producerSchemaId = uuid.stringify(message, 2)
       try {
-        const producerschema = await this.loadGlueSchema(schemaId)
+        const producerschema = await this.loadGlueSchema(producerSchemaId)
         if (!producerschema) throw new Error('Schema not found')
         if (producerschema.Status === 'FAILURE') {
           return {
@@ -289,7 +297,7 @@ export class GlueSchemaRegistry<T> {
           valid: true,
           headerversion,
           compression,
-          schemaId,
+          schemaId: producerSchemaId,
           schema: producerschema,
         }
       } catch (e) {
@@ -355,7 +363,7 @@ export class GlueSchemaRegistry<T> {
     return consumerschema.fromBuffer(await handlecompression(content), resolver)
   }
 
-  async getAvroSchemaForGlueId(id: string): Promise<avro.Type> {
+  private async getAvroSchemaForGlueId(id: string) {
     if (this.avroSchemaCache[id]) return this.avroSchemaCache[id]
     const schemastring = (await this.loadGlueSchema(id)).SchemaDefinition
     if (!schemastring) throw new Error('Glue returned undefined schema definition')
@@ -368,12 +376,9 @@ export class GlueSchemaRegistry<T> {
     const idasbytes = uuid.parse(id)
     return new Uint8Array(idasbytes)
   }
-
   private getResolver(producerschema: avro.Type, consumerschema: avro.Type) {
-    const resolver = consumerschema.createResolver(producerschema)
-    return resolver
+    return consumerschema.createResolver(producerschema)
   }
-
   private static initByteBuffer(value: number) {
     return Buffer.from([value])
   }
